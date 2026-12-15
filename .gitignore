@@ -1,0 +1,8 @@
+bin/
+obj/
+*.log
+*.zip
+*.pem
+*.har
+*.pfx
+.vs/
