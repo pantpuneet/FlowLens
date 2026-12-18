@@ -26,9 +26,10 @@ static class Checks {
                 }
                 if(c.Request.Path=="/"){
                     c.Response.ContentType="text/html";
-                    await c.Response.WriteAsync("""<script>setInterval(()=>{fetch("/ping?ignored=1");let w=new WebSocket("ws://127.0.0.1:18789/live");w.onopen=()=>w.send("sample");w.onmessage=()=>w.close()},500)</script>""");
+                    await c.Response.WriteAsync("""<script>setInterval(()=>{fetch("/ping?ignored=1",{method:"POST",headers:{"Content-Type":"application/json","X-Test-Sent":"hello","X-Api-Key":"dummy"},body:JSON.stringify({test:42})});let w=new WebSocket("ws://127.0.0.1:18789/live");w.onopen=()=>w.send("sample");w.onmessage=()=>w.close()},500)</script>""");
                     return;
                 }
+                c.Response.Headers["X-Test-Received"]="reply";
                 using var reader=new StreamReader(c.Request.Body);
                 await c.Response.WriteAsJsonAsync(new{items=new[]{"ok"},echo=await reader.ReadToEndAsync()});
             });
@@ -65,7 +66,7 @@ static class Checks {
             }
             await socket.CloseAsync(WebSocketCloseStatus.NormalClosure,"",ct.Token);
             var rows=engine.Snapshot();
-            Check(rows.Count(e=>e.Status==101)==4,"Bidirectional message history");
+            Check(rows.Count(e=>e.Status==101)==5,"Bidirectional message history");
             var har=Sessions.Har(rows);
             Check(!har.Contains("q=sample"),"No query parameters in recorded URL");
             var file=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".har");
@@ -75,18 +76,37 @@ static class Checks {
                 var report=Sessions.Report(rows,loaded,"missing");
                 Check(report.Contains("Missing or empty")&&report.Contains("BASELINE"),"Crawler checks and baseline");
             }finally{File.Delete(file);}
-            var capture=new ChromeCapture(engine);
+            var capture=new ChromeCapture(engine){BodyHost="127.0.0.1"};
             var run=Task.Run(()=>capture.Run(true));
             try{
                 for(int n=0;n<100 && !run.IsCompleted;n++){
-                    if(engine.Snapshot().Any(e=>e.Source=="Chrome text" && e.Method=="WS ←"))break;
+                    if(engine.Snapshot().Any(e=>e.Url.EndsWith("/ping")&&e.Output.Contains("echo"))&&engine.Snapshot().Any(e=>e.Source.EndsWith(" text") && e.Method=="WS ←"))break;
                     await Task.Delay(150);
                 }
             }finally{capture.Stop();await run.WaitAsync(TimeSpan.FromSeconds(8));}
             var browser=engine.Snapshot().Where(e=>e.Source.StartsWith("Chrome")).ToArray();
             Check(browser.Any(e=>e.Url.EndsWith("/ping") && e.Status==200),"Chrome HTTP capture ("+capture.State+")");
             Check(browser.Any(e=>e.Method=="WS ←" && e.Bytes==6) && browser.Any(e=>e.Method=="WS →"),"Chrome WS directions");
-            Check(browser.All(e=>e.Input=="" && e.Output=="" && !e.Url.Contains("?")),"Chrome metadata boundary");
+            Check(Inspector.Preview("""{"data":{"password":"fake","count":4}}""")=="""{"data":{"password":"[protected]","count":4}}""","Preserve non-sensitive JSON fields");
+            Check(browser.Where(e=>e.Method.StartsWith("WS")).GroupBy(e=>e.Source.Split(' ')[1]).Any(g=>g.Count()>=3),"Correlated socket conversation");
+            var ping=browser.First(e=>e.Url.EndsWith("/ping"));
+            Check(ping.Input.Contains("42")&&ping.Output.Contains("echo"),"Chrome inline text bodies");
+            Check(ping.Sent.GetValueOrDefault("X-Test-Sent")=="hello" && ping.Received.GetValueOrDefault("X-Test-Received")=="reply","Custom request and response headers");
+            Check(ping.Sent.GetValueOrDefault("X-Api-Key")=="[protected]" && browser.All(e=>!e.Url.Contains("?")),"Sensitive value protection");
+            Check(browser.Any(e=>e.Method=="WS" && e.Sent.ContainsKey("Upgrade") && e.Received.ContainsKey("Upgrade")),"WebSocket handshake");
+            Check(browser.Any(e=>e.Input=="sample")&&browser.Any(e=>e.Output=="sample"),"WebSocket text previews");
+            var count=engine.Snapshot().Length;engine.ToggleRecording();
+            await client.GetAsync(url);Check(engine.Snapshot().Length==count,"Pause keeps forwarding without recording");
+            engine.ToggleRecording();await client.GetAsync(url);Check(engine.Snapshot().Length==count+1,"Resume recording");
+            foreach(var ext in new[]{"csv","tsv","txt","html","ndjson","json","har"}){
+                var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+"."+ext);
+                try{
+                    Inspector.Export(path,ext=="har"?[ping]:browser);
+                    var content=File.ReadAllText(path);
+                    Check(content.Contains("hello") && !content.Contains("dummy") && (ext=="har"||content.Contains("sample")),"Export "+ext);
+                    if(ext is "json" or "ndjson" or "har")Check(Sessions.Read(path).Any(x=>x.Input.Contains("42")),"Reopen "+ext);
+                }finally{File.Delete(path);}
+            }
             await api.StopAsync();
             File.WriteAllLines("checks.log",log);return 0;
         }catch(Exception e){log.Add(e.ToString());File.WriteAllLines("checks.log",log);return 1;}

@@ -17,11 +17,16 @@ static class Program {
 sealed class Desk:Form {
     readonly Engine engine=new();
     ChromeCapture? capture;
+    readonly ComboBox kind=SelectOf("All traffic","HTTP","WebSockets");
+    readonly TextBox host=Box("",210);
+    readonly CheckBox pretty=new(){Text="Format JSON",Checked=true,AutoSize=true,Margin=new Padding(8)};
+    readonly TabControl detail=new(){Dock=DockStyle.Fill};
     readonly Label chromeInfo=Caption("Separate test profile");
     async void Launch(){
         if(capture!=null){capture.Stop();return;}
         tabs.SelectedIndex=0;archive=null;filter.Clear();RefreshRows();
-        var current=capture=new ChromeCapture(engine);
+        try{SetHost();}catch(Exception ex){MessageBox.Show(ex.Message);return;}
+        var current=capture=new ChromeCapture(engine){BodyHost=host.Text.Trim()};
         try{await Task.Run(()=>current.Run());}
         catch(Exception ex){if(!IsDisposed)MessageBox.Show(ex.Message,"Chrome capture");}
         finally{capture=null;if(!IsDisposed)chromeInfo.Text="Chrome closed";}
@@ -34,6 +39,7 @@ sealed class Desk:Form {
     readonly System.Windows.Forms.Timer tick=new(){Interval=250};
     readonly ListBox rules=new(){Dock=DockStyle.Top,Height=130};
     readonly TextBox sent=Editor(true),received=Editor(true);
+    Exchange? displayed;
     Exchange[] baseline=[],last=[];
     Exchange[]? archive;
     bool busy;
@@ -62,9 +68,26 @@ sealed class Desk:Form {
         dlg.Filter=formats;if(dlg.ShowDialog()==DialogResult.OK)run(dlg.FileName);
     }
     Exchange[] Rows()=>archive??engine.Snapshot();
-    const string Files="FlowLens JSON|*.json|HTTP Archive|*.har";
+    const string Files="FlowLens JSON|*.json|HTTP Archive|*.har|Newline JSON|*.ndjson";
+    void Display(Exchange e){
+        sent.Text=Inspector.Describe(e.Method+" "+e.Url,e.Sent,e.Input,pretty.Checked);
+        received.Text=Inspector.Describe($"{e.Status}   {e.Ms} ms   {e.Bytes} bytes",e.Received,e.Output,pretty.Checked);
+    }
+    void ExportVisible(){
+        var rows=list.Items.Cast<ListViewItem>().Select(i=>(Exchange)i.Tag!).ToArray();
+        if(rows.Length==0)throw new Exception("No visible traffic to export.");
+        FileAction(true,Inspector.Formats,p=>Inspector.Export(p,rows));
+    }
+    void SetHost(){
+        var name=host.Text.Trim();
+        if(Uri.TryCreate(name,UriKind.Absolute,out var url)&&url.Scheme is "https" or "http" or "ws" or "wss")name=url.IdnHost;
+        if(name!="" && Uri.CheckHostName(name)==UriHostNameType.Unknown)throw new Exception("Enter a hostname or a full URL.");
+        host.Text=name;
+        if(capture!=null)capture.BodyHost=name;
+        host.BackColor=name==""?Color.White:Color.Honeydew;
+    }
     public Desk(bool smoke=false){
-        Text="FlowLens   /   Local traffic inspector";Font=new Font("Segoe UI",10);
+        Text="FlowLens 0.4   /   Traffic inspector";Font=new Font("Segoe UI",10);
         ClientSize=new Size(1280,790);MinimumSize=new Size(920,650);StartPosition=FormStartPosition.CenterScreen;
         var top=Bar(Caption("FLOWLENS   /   Local API"),target,Btn("Apply",()=>{engine.Configure(target.Text.Trim());archive=null;RefreshRows();}),
             Btn("Save public PEM",()=>FileAction(true,"PEM certificate|*.pem",p=>File.WriteAllText(p,engine.Cert.ExportCertificatePem()))),info);
@@ -74,19 +97,35 @@ sealed class Desk:Form {
         var split=new SplitContainer{Dock=DockStyle.Fill,Width=1200,SplitterDistance=695,SplitterWidth=6};
         foreach(var (name,w) in new[]{("Time",85),("Method",85),("Host / path",245),("Code",60),("ms",60),("Bytes",70),("Source",125)})list.Columns.Add(name,w);
         split.Panel1.Controls.Add(list);
-        var detail=new TabControl{Dock=DockStyle.Fill};Page(detail,"Response",received);Page(detail,"Request",sent);
+        Page(detail,"Response",received);Page(detail,"Request",sent);
         split.Panel2.Controls.Add(detail);
-        filter.PlaceholderText="POST status:200 ms:50 /items";
+        filter.PlaceholderText="Search · status:200 ms:50";
         filter.TextChanged+=(_,_)=>RefreshRows();
         list.SelectedIndexChanged+=(_,_)=>{
             if(list.SelectedItems.Count==0)return;
             var e=(Exchange)list.SelectedItems[0].Tag!;
-            sent.Text=Describe(e.Method+" "+e.Url,e.Sent,e.Input);
-            received.Text=Describe($"{e.Status}   {e.Ms} ms   {e.Bytes} bytes",e.Received,e.Output);
+            if(ReferenceEquals(displayed,e))return;
+            displayed=e;Display(e);
+            if(e.Method=="WS →" || e.Method=="WS")detail.SelectedIndex=1;
+            else if(e.Method=="WS ←")detail.SelectedIndex=0;
         };
-        Page(tabs,"Traffic",split,Bar(Btn("Launch / stop Chrome",Launch),chromeInfo,Caption("Use test sites only. Stop closes this Chrome session. Open DevTools → Network for bodies.")),Bar(filter,Btn("Open",()=>FileAction(false,Files,p=>{archive=Sessions.Read(p);RefreshRows();})),
-            Btn("Export",()=>FileAction(true,Files,p=>File.WriteAllText(p,p.EndsWith(".har",StringComparison.OrdinalIgnoreCase)?Sessions.Har(Rows()):JsonSerializer.Serialize(Rows(),Sessions.Pretty)))),
-            Btn("Live",()=>{archive=null;RefreshRows();}),Btn("Clear live",()=>{lock(engine.History)engine.History.Clear();archive=null;RefreshRows();}),
+        var toggle=Btn("Ⅱ  Pause capture",engine.ToggleRecording);
+        toggle.Click+=(_,_)=>{
+            toggle.Text=engine.Recording?"Ⅱ  Pause capture":"▶  Resume capture";
+            toggle.BackColor=engine.Recording?Color.FromArgb(12,94,96):Color.FromArgb(161,74,15);
+            RefreshRows();
+        };
+        kind.SelectedIndexChanged+=(_,_)=>RefreshRows();
+        pretty.CheckedChanged+=(_,_)=>{if(list.SelectedItems.Count>0)Display((Exchange)list.SelectedItems[0].Tag!);};
+        host.PlaceholderText="Exact host or URL";
+        host.TextChanged+=(_,_)=>host.BackColor=Color.LemonChiffon;
+        Page(tabs,"Traffic",split,Bar(Btn("Launch / stop Chrome",Launch),chromeInfo,Caption("Body host"),host,Btn("Apply host",SetHost),Btn("Use selected host",()=>{
+                if(list.SelectedItems.Count==0)throw new Exception("Select a request first.");
+                host.Text=new Uri(((Exchange)list.SelectedItems[0].Tag!).Url).IdnHost;SetHost();
+            }),pretty),
+            Bar(toggle,kind,filter,Btn("Open",()=>FileAction(false,Files,p=>{archive=Sessions.Read(p);RefreshRows();})),
+            Btn("Export visible",ExportVisible),
+            Btn("Live",()=>{archive=null;RefreshRows();}),Btn("Clear live",()=>{engine.Clear();archive=null;RefreshRows();}),
             Btn("Copy to composer",()=>{
                 if(list.SelectedItems.Count==0)return;
                 var e=(Exchange)list.SelectedItems[0].Tag!;
@@ -133,12 +172,13 @@ sealed class Desk:Form {
                     Send(false,true);
                     for(int i=0;i<80 && list.Items.Count==0;i++)await Task.Delay(100);
                     if(list.Items.Count!=1 || !received.Text.Contains("Atlas"))throw new Exception("Composer or inspector failed");
+                    toggle.PerformClick();if(engine.Recording)throw new Exception("Pause failed");toggle.PerformClick();if(!engine.Recording)throw new Exception("Resume failed");kind.SelectedIndex=2;if(list.Items.Count!=0)throw new Exception("WS filter failed");kind.SelectedIndex=0;
                     foreach(TabPage page in tabs.TabPages){
                         tabs.SelectedTab=page;await Task.Delay(100);
                         if(page.Controls.Cast<Control>().Any(c=>c.Width<=0||c.Height<=0))throw new Exception(page.Text+" layout");
                     }
                     if(!report.Text.Contains("ENDPOINTS"))throw new Exception("Analysis failed");
-                    File.WriteAllText("desktop-check.log","PASS  WinForms startup, HTTPS composer, response inspector, four tabs and analysis");
+                    File.WriteAllText("desktop-check.log","PASS  WinForms startup, HTTPS composer, response inspector, pause/resume, socket filter, four tabs and analysis");
                     Close();
                 }
             }
@@ -154,11 +194,11 @@ sealed class Desk:Form {
         };
         FormClosed+=(_,_)=>{capture?.Stop();tick.Stop();Task.Run(async()=>await engine.DisposeAsync()).GetAwaiter().GetResult();};
     }
-    static string Describe(string title,object headers,string body)=>string.Join("\r\n\r\n",title,JsonSerializer.Serialize(headers,Sessions.Pretty),Sessions.Format(body)).ReplaceLineEndings("\r\n");
     void Analyze()=>report.Text=Sessions.Report(Rows(),baseline,field.Text.Trim()).ReplaceLineEndings("\r\n");
     void RefreshRows(){
         var selected=list.SelectedItems.Count>0?list.SelectedItems[0].Tag:null;
-        last=Rows();list.BeginUpdate();list.Items.Clear();sent.Clear();received.Clear();
+        var scrollAnchor=list.TopItem is {Index:>0} topRow?topRow.Tag:null;ListViewItem? anchor=null;
+        last=Rows();list.BeginUpdate();list.Items.Clear();
         var terms=filter.Text.Split(' ',StringSplitOptions.RemoveEmptyEntries);
         foreach(var e in last){
             bool Match(string term){
@@ -166,13 +206,14 @@ sealed class Desk:Form {
                 if(term.StartsWith("ms:")&&long.TryParse(term[3..],out var n))return e.Ms>=n;
                 return new[]{e.Method,e.Url,e.Source,e.Input,e.Output,e.Status.ToString()}.Any(v=>v?.Contains(term,StringComparison.OrdinalIgnoreCase)==true);
             }
-            if(!terms.All(Match))continue;
+            bool ws=e.Method.StartsWith("WS");
+            if((kind.SelectedIndex==1 && ws)||(kind.SelectedIndex==2 && !ws)||!terms.All(Match))continue;
             var row=new ListViewItem(new[]{e.Time.ToLocalTime().ToString("HH:mm:ss"),e.Method,new Uri(e.Url).Authority+new Uri(e.Url).AbsolutePath,e.Status.ToString(),e.Ms.ToString(),e.Bytes.ToString(),e.Source}){Tag=e};
             row.ForeColor=e.Status>=400?Color.Firebrick:Color.FromArgb(13,94,87);
-            list.Items.Add(row);if(ReferenceEquals(selected,e))row.Selected=true;
+            list.Items.Add(row);if(ReferenceEquals(scrollAnchor,e))anchor=row;if(ReferenceEquals(selected,e))row.Selected=true;
         }
         if(list.SelectedItems.Count==0&&list.Items.Count>0)list.Items[0].Selected=true;
-        list.EndUpdate();info.Text=$"{(archive==null?"LIVE":"FILE")}   {list.Items.Count}/{last.Length}   ·   HTTP 8788   HTTPS 8789   ·   {(engine.Target==""?"Demo":engine.Target)}";
+        if(list.Items.Count==0){displayed=null;sent.Clear();received.Clear();} list.EndUpdate();if(anchor!=null && anchor.Index>0 && selected!=null && ReferenceEquals(displayed,selected))list.TopItem=anchor;info.Text=$"{(archive==null?(engine.Recording?"LIVE":"PAUSED"):"FILE")}   {list.Items.Count}/{last.Length}   ·   HTTP 8788   HTTPS 8789   ·   {(engine.Target==""?"Demo":engine.Target)}";
     }
     async void Send(bool ws,bool tls){
         try{

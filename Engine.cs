@@ -59,8 +59,13 @@ sealed class Engine : IAsyncDisposable {
             throw new Exception("Enter a loopback HTTP(S) origin, e.g. http://127.0.0.1:5000");
         Target=address.TrimEnd('/');
     }
-    public void Add(Exchange x){
-        lock(History){History.Insert(0,x);if(History.Count>500)History.RemoveAt(500);}
+    int generation;
+    public int Generation=>Volatile.Read(ref generation);
+    public bool Recording=>(Generation&1)==0;
+    public void ToggleRecording(){lock(History)Interlocked.Increment(ref generation);}
+    public void Clear(){lock(History){History.Clear();Interlocked.Add(ref generation,2);}}
+    public void Add(Exchange x,int? started=null){
+        lock(History){if(!Recording || (started!=null && started!=Generation))return;History.Insert(0,x);if(History.Count>500)History.RemoveAt(500);}
     }
     public Exchange[] Snapshot(){lock(History)return History.ToArray();}
     async Task<Edit> Break(string phase,string path,Edit original,CancellationToken ct){
@@ -72,15 +77,13 @@ sealed class Engine : IAsyncDisposable {
         finally{t.TrySetCanceled();}
     }
     static readonly HashSet<string> Skip=new("Connection Keep-Alive Proxy-Authenticate Proxy-Authorization TE Trailer Transfer-Encoding Upgrade Host Content-Length".Split(),StringComparer.OrdinalIgnoreCase);
-    static Dictionary<string,string> Headers(IHeaderDictionary h)=>h.Where(k=>
-        "content-type accept date user-agent cache-control retry-after content-encoding".Split().Contains(k.Key.ToLowerInvariant()))
-        .ToDictionary(k=>k.Key,k=>k.Value.ToString());
+    static Dictionary<string,string> Headers(IHeaderDictionary h)=>h.ToDictionary(k=>k.Key,k=>Inspector.Header(k.Key,string.Join("\n",k.Value.ToArray())));
     static bool Textual(string? type)=>type!=null && (type.StartsWith("text/") || type.Contains("json") || type.Contains("xml"));
     static string Preview(byte[] bytes,string? type)=>bytes.Length==0?"":Textual(type)?
         Encoding.UTF8.GetString(bytes,0,Math.Min(16384,bytes.Length))+(bytes.Length>16384?" … [truncated]":""):
         "[hex] "+Convert.ToHexString(bytes.AsSpan(0,Math.Min(128,bytes.Length)));
     async Task Handle(HttpContext c){
-        var r=c.Request;var s=c.Response;var ct=c.RequestAborted;
+        var started=Generation;var r=c.Request;var s=c.Response;var ct=c.RequestAborted;
         if(r.Host.Value!=$"127.0.0.1:{c.Connection.LocalPort}" ||
             (r.Headers.ContainsKey("Origin") && r.Headers.Origin.ToString()!=$"{r.Scheme}://{r.Host}") ||
             r.Headers["Sec-Fetch-Site"].ToString()=="cross-site"){s.StatusCode=403;return;}
@@ -133,7 +136,7 @@ sealed class Engine : IAsyncDisposable {
         }
         if(r.Method=="HEAD" || s.StatusCode is 204 or 205 or 304)output=[];
         Add(new(DateTimeOffset.Now,r.Method,url,s.StatusCode,sw.ElapsedMilliseconds,output.Length,
-            Headers(r.Headers),Preview(input,r.ContentType),Headers(s.Headers),Preview(output,s.ContentType),source+(changed?" · edited":"")));
+            Headers(r.Headers),Preview(input,r.ContentType),Headers(s.Headers),Preview(output,s.ContentType),source+(changed?" · edited":"")),started);
         if(output.Length>0)await s.Body.WriteAsync(output,ct);
     }
     async Task Socket(HttpContext c,string target,string path,string url){
@@ -150,6 +153,7 @@ sealed class Engine : IAsyncDisposable {
                 cancel.CancelAfter(Timeout.Infinite);
             }
             using var local=await c.WebSockets.AcceptWebSocketAsync();
+            Add(new(DateTimeOffset.Now,"WS",url,101,0,0,Headers(c.Request.Headers),"",Headers(c.Response.Headers),"",id+" handshake"));
             async Task Pump(WebSocket from,WebSocket to,bool outgoing){
                 var data=new byte[16384];
                 using var sample=new MemoryStream();

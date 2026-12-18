@@ -10,7 +10,7 @@ static class Sessions {
     static string Mime(Dictionary<string,string> h)=>h.FirstOrDefault(p=>p.Key.Equals("content-type",StringComparison.OrdinalIgnoreCase)).Value??"application/octet-stream";
     public static string Har(Exchange[] rows){
         var empty=Array.Empty<object>();
-        return JsonSerializer.Serialize(new{log=new{version="1.2",creator=new{name="FlowLens",version="0.3"},
+        return JsonSerializer.Serialize(new{log=new{version="1.2",creator=new{name="FlowLens",version="0.4"},
             entries=rows.Where(e=>!e.Method.StartsWith("WS")).Select(e=>new{
                 startedDateTime=e.Time.AddMilliseconds(-e.Ms),time=e.Ms,
                 request=new{method=e.Method,url=e.Url,httpVersion="",headers=Headers(e.Sent),cookies=empty,queryString=empty,
@@ -21,11 +21,11 @@ static class Sessions {
             })}},Pretty);
     }
     public static Exchange[] Read(string file){
-        if(new FileInfo(file).Length>33554432)throw new Exception("File exceeds 32 MiB");
+        if(new FileInfo(file).Length>134217728)throw new Exception("File exceeds 128 MiB");
         var text=File.ReadAllText(file);
         if(!file.EndsWith(".har",StringComparison.OrdinalIgnoreCase)){
-            var rows=JsonSerializer.Deserialize<Exchange[]>(text)??throw new Exception("Invalid session");
-            if(rows.Any(e=>e==null || e.Method==null || e.Input==null || e.Output==null || e.Sent==null || e.Received==null || !Uri.TryCreate(e.Url,UriKind.Absolute,out _)))throw new Exception("Invalid exchange");
+            var rows=file.EndsWith(".ndjson",StringComparison.OrdinalIgnoreCase)?File.ReadLines(file).Where(l=>l.Trim()!="").Take(500).Select(l=>JsonSerializer.Deserialize<Exchange>(l)!).ToArray():JsonSerializer.Deserialize<Exchange[]>(text)??throw new Exception("Invalid session");
+            if(rows.Any(e=>e==null || e.Source==null || e.Method==null || e.Input==null || e.Output==null || e.Sent==null || e.Received==null || !Uri.TryCreate(e.Url,UriKind.Absolute,out _)))throw new Exception("Invalid exchange");
             return rows.Take(500).ToArray();
         }
         var entries=JsonNode.Parse(text)!["log"]!["entries"]!.AsArray();
@@ -33,7 +33,7 @@ static class Sessions {
             var result=new Dictionary<string,string>();
             foreach(var h in n["headers"]?.AsArray()??new JsonArray()){
                 var key=h!["name"]!.ToString().ToLowerInvariant();
-                if(key is "content-type" or "accept" or "date" or "retry-after" or "cache-control")result[key]=h["value"]!.ToString();
+                result[key]=(result.TryGetValue(key,out var old)?old+"\n":"")+Inspector.Header(key,h["value"]!.ToString());
             }
             return result;
         }
